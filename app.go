@@ -1,208 +1,227 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"ofam.dev/o-mermaid/renderer"
-	"ofam.dev/ochazuke"
-	ocli "ofam.dev/ochazuke/cli"
+	"ofam.dev/oden"
 )
 
-// The application: one ochazuke runtime with two nouns and no page.
-//
-//   - theme: the renderer's themes, a facts noun (list, show, get over the
-//     embedded themes.json; read-only, so it has no archive or edit);
-//   - diagram: a command noun with no store of its own: convert (and the
-//     svg, png and html words, aliases that fix its format) renders Mermaid and
-//     writes a file, wrap puts an existing SVG in a page. They create files,
-//     not things the noun lists, so the scaffold's list, show, edit and
-//     archive do not apply to it.
-//
-// pick (the file picker) is a command, not a verb: it opens a terminal page
-// and prints the choice, so it has nothing to answer a caller that is not at
-// a terminal.
+// Version is the application and catalog version.
+const Version = "0.2.0"
 
-// App is o-mermaid's state: the runtime and the streams a conversion reads
-// (standard input for "-") and answers on.
+// Namespace is the singular namespace o-mermaid declares.
+const Namespace = "mermaid"
+
+// App holds o-mermaid's runtime dependencies shared by the CLI and the TUI.
 type App struct {
-	r     *ochazuke.Runtime
-	Stdin io.Reader
-	raw   []byte // bytes a conversion wrote to stdout (--output -), printed in place of the JSON
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+	Dir            string
 }
 
-// New builds the runtime.
-func New(stdin io.Reader) (*App, error) {
-	a := &App{r: ochazuke.NewRuntime(), Stdin: stdin}
-	a.r.Define("theme").Main().Props(themeProps()...).Store(themeStore()).Columns(themeColumns...).
-		Verb("list", themeList, "the themes by name: rows {noun, id, label, data: every color, cells: name, bg, fg}").Rows("theme").Fetch()
-	a.registerVerbs()
-	return a, nil
-}
-
-// Shell is the NOUN VERB command line over the runtime.
-func (a *App) Shell(stdout, stderr io.Writer) *ocli.Shell {
-	sh := ocli.New(a.r, "o-mermaid", a.Stdin, stdout, stderr)
-	sh.Usage = ocli.DefaultUsage("o-mermaid")
-	return sh
-}
-
-var themeColumns = []ochazuke.Column{{Title: "name", Min: 12}, {Title: "bg", Priority: 1}, {Title: "fg", Priority: 2}}
-
-func themeProps() []ochazuke.PropSpec {
-	text := func(name, desc string) ochazuke.PropSpec {
-		return ochazuke.PropSpec{Name: name, ReadOnly: true, Parameter: ochazuke.Parameter{Type: "string", Description: desc}}
+// NewApp constructs an App with the provided streams.
+func NewApp(stdin io.Reader, stdout, stderr io.Writer) *App {
+	if stdin == nil {
+		stdin = os.Stdin
 	}
-	return []ochazuke.PropSpec{
-		{Name: "name", Key: true, Parameter: ochazuke.Parameter{Type: "string", Description: "The theme's name, as --theme takes it"}},
-		text("bg", "The background color"),
-		text("fg", "The foreground color"),
-		{Name: "colors", ReadOnly: true, Parameter: ochazuke.Parameter{Type: ochazuke.PropObject, Description: "Every color the theme sets: bg, fg and, for the richer themes, line, accent and muted"}},
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	return &App{
+		Stdin:  stdin,
+		Stdout: stdout,
+		Stderr: stderr,
 	}
 }
 
-func themeThing(name string, colors map[string]string) ochazuke.Thing {
-	all := map[string]any{}
-	for k, v := range colors {
-		all[k] = v
-	}
-	return ochazuke.Thing{"name": name, "bg": colors["bg"], "fg": colors["fg"], "colors": all}
+// ThemeInfo describes one embedded Beautiful Mermaid theme.
+type ThemeInfo struct {
+	Name   string            `json:"name"`
+	BG     string            `json:"bg"`
+	FG     string            `json:"fg"`
+	Line   string            `json:"line,omitempty"`
+	Accent string            `json:"accent,omitempty"`
+	Muted  string            `json:"muted,omitempty"`
+	Colors map[string]string `json:"colors"`
 }
 
-func themeStore() ochazuke.Store {
-	return ochazuke.Store{Kind: ochazuke.KindCollection, Facts: true,
-		Get: func(_ ochazuke.Ctx, name string) (ochazuke.Thing, error) {
-			colors, ok := renderer.Themes()[name]
-			if !ok {
-				return nil, fmt.Errorf("unknown theme %q; run theme list", name)
-			}
-			return themeThing(name, colors), nil
-		},
-		List: func(ochazuke.Ctx, ochazuke.ListQuery) ([]ochazuke.Thing, error) {
-			themes := renderer.Themes()
-			names := make([]string, 0, len(themes))
-			for name := range themes {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			out := make([]ochazuke.Thing, len(names))
-			for i, name := range names {
-				out[i] = themeThing(name, themes[name])
-			}
-			return out, nil
-		},
-	}
+// DiagramInfo describes a Mermaid or SVG diagram file discovered in a directory.
+type DiagramInfo struct {
+	Name    string    `json:"name"`
+	Path    string    `json:"path"`
+	RelPath string    `json:"relPath"`
+	Kind    string    `json:"kind"` // "mmd" or "svg"
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modTime"`
+	Preview string    `json:"preview,omitempty"`
 }
 
-func themeList(ochazuke.Ctx) ochazuke.Result {
-	themes := renderer.Themes()
-	names := make([]string, 0, len(themes))
-	for name := range themes {
+func listThemes() []ThemeInfo {
+	raw := renderer.Themes()
+	names := make([]string, 0, len(raw))
+	for name := range raw {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	rows := make([]ocli.Row, len(names))
+	out := make([]ThemeInfo, len(names))
 	for i, name := range names {
-		c := themes[name]
-		rows[i] = ocli.Row{Noun: "theme", ID: name, Label: name, Data: c, Cells: []string{name, c["bg"], c["fg"]}}
+		c := raw[name]
+		out[i] = ThemeInfo{
+			Name:   name,
+			BG:     c["bg"],
+			FG:     c["fg"],
+			Line:   c["line"],
+			Accent: c["accent"],
+			Muted:  c["muted"],
+			Colors: c,
+		}
 	}
-	return ochazuke.Done(rows)
+	return out
 }
 
-func (a *App) registerVerbs() {
-	r := a.r
-	r.Define("diagram").Kind(ochazuke.NounKindCommand).
-		Verb("convert", a.convert, "render Mermaid (a file, - for standard input, or --code) to svg, png or html (--format); writes a file beside the input, or --output PATH, a folder, or - for standard output: {path, format, bytes}").Positional("input").
-		Verb("wrap", a.wrap, "wrap an existing SVG file in screenshot-ready HTML: {path, format, bytes}").Positional("input")
-	text := func(d string) ochazuke.Parameter { return ochazuke.Parameter{Type: "string", Description: d} }
-	path := func(d string) ochazuke.Parameter {
-		return ochazuke.Parameter{Type: ochazuke.PropPath, Description: d, Free: true}
+func findTheme(name string) (ThemeInfo, error) {
+	raw := renderer.Themes()
+	c, ok := raw[name]
+	if !ok {
+		return ThemeInfo{}, fmt.Errorf("unknown theme %q; run theme list", name)
 	}
-	common := func() map[string]ochazuke.Parameter {
-		return map[string]ochazuke.Parameter{
-			"input":      path("the Mermaid file; - reads standard input"),
-			"code":       text("inline Mermaid source, instead of a file"),
-			"output":     path("the output path or an existing folder; - writes the bytes to standard output (default: beside the input)"),
-			"theme":      {Type: "string", Noun: "theme", Description: "a theme name (theme list; default default)"},
-			"chrome":     path("the Chrome or Chromium executable (default: found on this machine)"),
-			"background": text("the HTML or PNG background color (default: the theme's)"),
-			"padding":    {Type: ochazuke.SettingInteger, Description: "HTML and PNG padding in pixels (default 40)"},
-			"force":      {Type: "boolean", Description: "replace an existing output file"},
-			"timeout":    text("give up rendering after this long (default 1m)"),
-		}
-	}
-	set := func(key string, params map[string]ochazuke.Parameter) {
-		op := r.Operations.At(ochazuke.Key(r.CanonicalKey(key)))
-		op.Parameters, op.Result = params, "{path, format, bytes}"
-		r.Operations.Set(op)
-	}
-	withFormat := common()
-	withFormat["format"] = ochazuke.Parameter{Type: "string", Enum: Formats, Description: "svg (default), png or html"}
-	set("diagram.convert", withFormat)
-	set("diagram.wrap", map[string]ochazuke.Parameter{
-		"input":      path("the SVG file"),
-		"output":     path("the output HTML path or an existing folder (default: beside the input)"),
-		"background": text("the page's background color (default: the SVG's)"),
-		"padding":    {Type: ochazuke.SettingInteger, Description: "padding in pixels (default 40)"},
-		"force":      {Type: "boolean", Description: "replace an existing output file"},
-	})
-	// The command-line words from before they were verbs: svg, png and html
-	// are convert with the format set; themes is theme list.
-	words := []ochazuke.ActionAlias{{Alias: "themes", Action: "theme.list", Bare: true, Shadows: true}}
-	for _, format := range Formats {
-		words = append(words, ochazuke.ActionAlias{Alias: format, Action: "diagram.convert", Args: ochazuke.Arguments{"format": format}, Bare: true, Shadows: true,
-			Note: "convert with --format " + format})
-	}
-	for _, w := range words {
-		if err := r.AddActionAlias(w); err != nil {
-			panic(err)
-		}
-	}
-	// Both verbs write a file; the history records them as changes.
-	for _, key := range []string{"diagram.convert", "diagram.wrap"} {
-		op, ok := r.Operations.Find(ochazuke.Key(r.CanonicalKey(key)))
-		if !ok {
-			panic("no operation " + key)
-		}
-		op.HistoryKind = ochazuke.HistoryChange
-		r.Operations.Set(op)
-	}
+	return ThemeInfo{
+		Name:   name,
+		BG:     c["bg"],
+		FG:     c["fg"],
+		Line:   c["line"],
+		Accent: c["accent"],
+		Muted:  c["muted"],
+		Colors: c,
+	}, nil
 }
 
-// convert is the handler of convert: --format, default svg.
-func (a *App) convert(c ochazuke.Ctx) ochazuke.Result {
-	o := DefaultConvert()
-	o.Input, o.Code, o.Output = ochazuke.StringArg(c.Args, "input", ""), ochazuke.StringArg(c.Args, "code", ""), ochazuke.StringArg(c.Args, "output", "")
-	o.Theme, o.Chrome, o.Background = ochazuke.StringArg(c.Args, "theme", o.Theme), ochazuke.StringArg(c.Args, "chrome", ""), ochazuke.StringArg(c.Args, "background", "")
-	o.Format = ochazuke.StringArg(c.Args, "format", o.Format)
-	o.Padding = ochazuke.IntArg(c.Args, "padding", o.Padding)
-	o.Force, _ = c.Args["force"].(bool)
-	if v := ochazuke.StringArg(c.Args, "timeout", ""); v != "" {
-		d, err := time.ParseDuration(v)
+func themeCandidates(themes []ThemeInfo) []oden.Candidate {
+	out := make([]oden.Candidate, 0, len(themes))
+	for _, th := range themes {
+		sub := fmt.Sprintf("bg %s · fg %s", th.BG, th.FG)
+		if th.Accent != "" {
+			sub += " · accent " + th.Accent
+		}
+		out = append(out, oden.Candidate{
+			ID:       th.Name,
+			Title:    th.Name,
+			Subtitle: sub,
+			Data:     th,
+		})
+	}
+	return out
+}
+
+func (a *App) workDir() string {
+	if a.Dir != "" {
+		return a.Dir
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		return wd
+	}
+	return "."
+}
+
+// scanDiagrams walks root (up to depth 3, skipping hidden/vendor/node_modules)
+// and returns discovered .mmd, .mermaid, and .svg diagram files.
+func scanDiagrams(root string) []DiagramInfo {
+	if root == "" {
+		root = "."
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = root
+	}
+	var out []DiagramInfo
+	_ = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return ochazuke.Failed(err)
+			return nil
 		}
-		o.Timeout = d
-	}
-	res, data, err := a.Convert(context.Background(), o)
-	if err != nil {
-		return ochazuke.Failed(err)
-	}
-	if data != nil {
-		a.raw = data
-	}
-	return ochazuke.Done(res)
+		rel, relErr := filepath.Rel(absRoot, path)
+		if relErr != nil {
+			rel = d.Name()
+		}
+		if d.IsDir() {
+			if path == absRoot {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "dist" {
+				return filepath.SkipDir
+			}
+			if strings.Count(rel, string(filepath.Separator)) >= 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		var kind string
+		switch ext {
+		case ".mmd", ".mermaid":
+			kind = "mmd"
+		case ".svg":
+			kind = "svg"
+		default:
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		out = append(out, DiagramInfo{
+			Name:    strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())),
+			Path:    path,
+			RelPath: rel,
+			Kind:    kind,
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		})
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].RelPath < out[j].RelPath
+	})
+	return out
 }
 
-func (a *App) wrap(c ochazuke.Ctx) ochazuke.Result {
-	o := WrapOptions{Input: ochazuke.StringArg(c.Args, "input", ""), Output: ochazuke.StringArg(c.Args, "output", ""), Background: ochazuke.StringArg(c.Args, "background", ""), Padding: ochazuke.IntArg(c.Args, "padding", 40)}
-	o.Force, _ = c.Args["force"].(bool)
-	res, err := a.Wrap(o)
-	if err != nil {
-		return ochazuke.Failed(err)
+func readDiagramPreview(path string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 8192
 	}
-	return ochazuke.Done(res)
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func humanBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
 }

@@ -3,114 +3,165 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"ofam.dev/ochazuke"
+
+	"ofam.dev/ochazuke/core"
+	otea "ofam.dev/ochazuke/tea"
+	"ofam.dev/ochazuke/ui"
+	"ofam.dev/ochazuke/widgets/input"
+	"ofam.dev/ochazuke/widgets/pathpicker"
 )
 
-func pick(ctx context.Context, args []string, stdout io.Writer) error {
-	f := flag.NewFlagSet("pick", flag.ContinueOnError)
-	kind := f.String("kind", "file", "file, dir or any")
-	path := f.String("path", "", "initial path")
-	words, err := parseFlags(f, args)
-	if errors.Is(err, flag.ErrHelp) {
-		return nil
+type pickerState struct {
+	PP       *pathpicker.Model
+	Selected string
+	Title    string
+}
+
+func newPathPickerShell(startPath, kind string) (*otea.Shell, *string, error) {
+	mode := pathpicker.PickFile
+	switch kind {
+	case "", "file":
+		mode = pathpicker.PickFile
+	case "dir":
+		mode = pathpicker.PickDir
+	case "any":
+		mode = pathpicker.PickAny
+	default:
+		return nil, nil, fmt.Errorf("kind must be file, dir or any")
 	}
+	dir := startPath
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			dir = "."
+		}
+	} else if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	pp, err := pathpicker.New(pathpicker.OSFS{}, dir, mode)
+	if err != nil {
+		return nil, nil, err
+	}
+	pp.ShowPreview = true
+
+	selected := new(string)
+	pModes := []core.Mode{{Name: "pick"}}
+	specs := []core.CommandSpec{
+		{ID: "pick.insert", Description: "Type into the path filter"},
+		{ID: "pick.backspace", Description: "Delete last character"},
+		{ID: "pick.cancel", Description: "Cancel selection"},
+		{ID: pathpicker.CmdOpen, Description: "Open directory or select file"},
+		{ID: pathpicker.CmdSelect, Description: "Select highlighted entry"},
+		{ID: pathpicker.CmdParent, Description: "Go to parent directory"},
+		{ID: pathpicker.CmdHome, Description: "Jump to home directory"},
+		{ID: pathpicker.CmdHiddenToggle, Description: "Toggle dotfiles"},
+		{ID: pathpicker.CmdPreviewToggle, Description: "Toggle preview"},
+		{ID: pathpicker.CmdModeCycle, Description: "Cycle match mode"},
+	}
+	specs = append(specs, core.MotionSpecs()...)
+	specs = append(specs, input.ReadlineSpecs()...)
+
+	text := map[string]any{"text": "$text"}
+	bs := []core.Binding{
+		bindClass("pick", core.ClassPrintable, "pick.insert", text, "type"),
+		bindClass("pick", core.ClassPaste, "pick.insert", text, "paste"),
+		bind("pick", "backspace", "pick.backspace", "delete"),
+		bind("pick", "enter", pathpicker.CmdOpen, "open/select"),
+		bind("pick", "ctrl+s", pathpicker.CmdSelect, "select"),
+		bind("pick", "alt+up", pathpicker.CmdParent, "parent"),
+		bind("pick", "ctrl+h", pathpicker.CmdHiddenToggle, "hidden"),
+		bind("pick", "tab", pathpicker.CmdModeCycle, "match mode"),
+		bind("pick", "esc", "pick.cancel", "cancel"),
+		bind("pick", "down", "motion.down", "next"),
+		bind("pick", "ctrl+n", "motion.down", "next"),
+		bind("pick", "up", "motion.up", "prev"),
+		bind("pick", "ctrl+p", "motion.up", "prev"),
+	}
+	km, err := core.NewKeymap(pModes, bs, specs...)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	e := core.NewEngine(km)
+	handle := func(id string) {
+		e.Handle(id, func(s core.State, c core.Command) core.StepResult {
+			st, _ := s.Pages["pick"].Data.(pickerState)
+			switch c.ID {
+			case "pick.insert":
+				st.PP.AppendQuery(c.Arg("text"))
+			case "pick.backspace":
+				st.PP.BackspaceQuery()
+			case "pick.cancel":
+				return core.Next(s, core.QuitEffect{})
+			default:
+				picked, _ := st.PP.HandleCommand(c)
+				if picked != nil {
+					*selected = picked.Path
+					st.Selected = picked.Path
+					f := s.Pages["pick"]
+					f.Data = st
+					s.Pages = maps.Clone(s.Pages)
+					s.Pages["pick"] = f
+					return core.Next(s, core.QuitEffect{})
+				}
+			}
+			f := s.Pages["pick"]
+			f.Data = st
+			s.Pages = maps.Clone(s.Pages)
+			s.Pages["pick"] = f
+			return core.Next(s)
+		})
+	}
+	for _, sp := range specs {
+		handle(sp.ID)
+	}
+
+	title := "o-mermaid pick (" + string(mode) + ") · enter open/select · alt+up parent · ctrl+h hidden · esc cancel"
+	initial := core.NewState(core.Frame{
+		ID:      "pick",
+		FocusID: "pathpicker",
+		Mode:    "pick",
+		Data:    pickerState{PP: pp, Title: title},
+	})
+	view := func(s core.State) ui.ViewNode {
+		st, _ := s.Pages["pick"].Data.(pickerState)
+		w := s.Width
+		if w <= 0 {
+			w = 100
+		}
+		return ui.ViewNode{
+			ID:   "root",
+			Kind: ui.KindVStack,
+			Children: []ui.ViewNode{
+				textNode(clip(" "+st.Title, w), "title"),
+				st.PP.View("pathpicker"),
+			},
+		}
+	}
+	sh := otea.New(e, initial, view, ui.DefaultDarkTheme())
+	return sh, selected, nil
+}
+
+func runPick(ctx context.Context, startPath, kind string, stdout io.Writer) error {
+	sh, selected, err := newPathPickerShell(startPath, kind)
 	if err != nil {
 		return err
 	}
-	if len(words) != 0 {
-		return errors.New("usage: pick [--kind file|dir|any] [--path PATH]")
-	}
-	if *kind != "file" && *kind != "dir" && *kind != "any" {
-		return errors.New("kind must be file, dir or any")
-	}
-	model, selected, err := pickerModel(*path, *kind)
-	if err != nil {
+	if _, err := tea.NewProgram(sh, tea.WithContext(ctx), tea.WithOutput(os.Stderr)).Run(); err != nil && !errors.Is(err, tea.ErrProgramKilled) {
 		return err
 	}
-	if _, err := tea.NewProgram(model, tea.WithContext(ctx), tea.WithOutput(os.Stderr)).Run(); err != nil {
-		return err
-	}
-	if *selected == "" {
+	if strings.TrimSpace(*selected) == "" {
 		return errors.New("selection cancelled")
 	}
-	fmt.Fprintln(stdout, *selected)
-	return nil
-}
-
-// Namespace is the singular namespace o-mermaid declares (lexicon plan): the
-// picker's operations are mermaid.<noun>.<verb>.
-const Namespace = "mermaid"
-
-func init() {
-	if err := ochazuke.DeclareNamespace(Namespace); err != nil {
-		panic(err)
-	}
-}
-
-func pickerModel(path, kind string) (*ochazuke.Model, *string, error) {
-	r := ochazuke.NewRuntime()
-	r.Instance("selection")
-	input := ochazuke.NewInput("path", path, false)
-	input.Kind, input.PathFilter = "path", kind
-	if err := r.AddInput(input, ochazuke.Parent("selection"), ochazuke.Kind("prompt")); err != nil {
-		return nil, nil, err
-	}
-	selected := new(string)
-	r.Register(ochazuke.Operation{Key: "selection.accept", Description: "Accept the selected path and exit", Run: func(_ *ochazuke.Runtime, _ ochazuke.Context, _ ochazuke.Arguments) (any, error) {
-		path, err := filepath.Abs(string(input.Text))
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
-		if kind == "file" && !info.Mode().IsRegular() || kind == "dir" && !info.IsDir() {
-			return nil, fmt.Errorf("choose a %s", kind)
-		}
-		*selected = path
-		r.Quit = true
-		return path, nil
-	}})
-	r.Define("app").Mode("").
-		Bind("ctrl+o", ochazuke.Do("picker.open").Guard("no-modal").Captured()).
-		Bind("enter", ochazuke.Do("selection.accept").Guard("no-modal").Captured())
-	_, err := r.AddPage("selection", "Select a "+kind, func(_ *ochazuke.Runtime, width, height int) ochazuke.Block {
-		return ochazuke.InputBlock(input, width, height)
-	}, ochazuke.Focus("path"))
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := r.OpenPage("selection"); err != nil {
-		return nil, nil, err
-	}
-	model := ochazuke.NewModel(r)
-	model.Title = "Mermaid: Ctrl-O browse · Enter accept · Ctrl-C cancel"
-	return model, selected, nil
-}
-
-// parseFlags parses flags that may come before or after the positional words.
-func parseFlags(f *flag.FlagSet, args []string) ([]string, error) {
-	var words []string
-	for len(args) > 0 {
-		if args[0] == "--" {
-			return append(words, args[1:]...), nil
-		}
-		if err := f.Parse(args); err != nil {
-			return nil, err
-		}
-		args = f.Args()
-		if len(args) > 0 {
-			words = append(words, args[0])
-			args = args[1:]
-		}
-	}
-	return words, nil
+	_, err = fmt.Fprintln(stdout, *selected)
+	return err
 }

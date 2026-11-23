@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	tea "charm.land/bubbletea/v2"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,7 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"ofam.dev/ochazuke"
+	"ofam.dev/ochazuke/widgets/pathpicker"
+	"ofam.dev/oden"
 )
 
 // run is one o-mermaid invocation with empty standard input; its output is
@@ -67,18 +67,13 @@ func TestWrapAndOverwriteProtection(t *testing.T) {
 	}
 }
 
-// themes is theme list through a bare word; theme show answers one theme's
-// colors; svg is convert with the format set (it reaches convert's checks).
 func TestThemeWordsAndFormatAliases(t *testing.T) {
 	var out bytes.Buffer
-	if err := Main(context.Background(), []string{"themes", "--json", "{}"}, strings.NewReader(""), &out, io.Discard); err != nil {
+	if err := Main(context.Background(), []string{"themes", "--json"}, strings.NewReader(""), &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	var rows []struct {
-		ID    string   `json:"id"`
-		Cells []string `json:"cells"`
-	}
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) < 2 || len(rows[0].Cells) != 3 {
+	var themes []ThemeInfo
+	if err := json.Unmarshal(out.Bytes(), &themes); err != nil || len(themes) < 2 {
 		t.Fatalf("themes %q %v", out.String(), err)
 	}
 	out.Reset()
@@ -122,60 +117,131 @@ func TestInvalidConversionDoesNotWrite(t *testing.T) {
 	}
 }
 
-func TestPickerRejectsWrongKindAndAcceptsDirectory(t *testing.T) {
+func TestCLISurfaceAndProtocol(t *testing.T) {
+	var out bytes.Buffer
+
+	// --version
+	if err := Main(context.Background(), []string{"--version"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("--version: %v", err)
+	}
+	if !strings.Contains(out.String(), "o-mermaid "+Version) {
+		t.Fatalf("unexpected version output: %q", out.String())
+	}
+
+	// binding check
+	out.Reset()
+	if err := Main(context.Background(), []string{"binding", "check", "--json"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("binding check: %v\n%s", err, out.String())
+	}
+	var report struct {
+		OK       bool `json:"ok"`
+		Checked  int  `json:"checked"`
+		Errors   int  `json:"errors"`
+		Warnings int  `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("binding check json: %v", err)
+	}
+	if !report.OK || report.Errors != 0 || report.Checked == 0 {
+		t.Fatalf("binding check unexpected report: %+v", report)
+	}
+
+	// inspect actions
+	out.Reset()
+	if err := Main(context.Background(), []string{"inspect", "actions", "--json"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("inspect actions: %v", err)
+	}
+	if !strings.Contains(out.String(), "diagram.convert") || !strings.Contains(out.String(), "theme.pick") {
+		t.Fatalf("inspect actions missing expected commands: %q", out.String())
+	}
+
+	// catalog
+	out.Reset()
+	if err := Main(context.Background(), []string{"catalog"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	if !strings.Contains(out.String(), "mermaid.diagram") || !strings.Contains(out.String(), "mermaid.theme") {
+		t.Fatalf("catalog missing schemas: %q", out.String())
+	}
+
+	// query mermaid.theme
+	out.Reset()
+	if err := Main(context.Background(), []string{"query", "--kind", "mermaid.theme", "tokyo"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("query mermaid.theme: %v", err)
+	}
+	var qres oden.ExtQueryResult
+	if err := json.Unmarshal(out.Bytes(), &qres); err != nil {
+		t.Fatalf("query json: %v", err)
+	}
+	if qres.Total == 0 {
+		t.Fatalf("expected tokyo themes in query result")
+	}
+
+	// query mermaid.diagram
+	diagDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(diagDir, "sample.mmd"), []byte("graph TD; A-->B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appDiag := NewApp(strings.NewReader(""), &out, io.Discard)
+	appDiag.Dir = diagDir
+	out.Reset()
+	if err := appDiag.RunCLI(context.Background(), []string{"query", "--kind", "mermaid.diagram", "sample"}); err != nil {
+		t.Fatalf("query mermaid.diagram: %v", err)
+	}
+	var dres oden.ExtQueryResult
+	if err := json.Unmarshal(out.Bytes(), &dres); err != nil {
+		t.Fatalf("query diagram json: %v", err)
+	}
+	if dres.Total != 1 || dres.Items[0].Kind != "mermaid.diagram" {
+		t.Fatalf("unexpected diagram query result: %+v", dres)
+	}
+
+	// capabilities
+	out.Reset()
+	if err := Main(context.Background(), []string{"capabilities", "--json"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("capabilities: %v", err)
+	}
+	if !strings.Contains(out.String(), "o-mermaid") {
+		t.Fatalf("capabilities missing name: %q", out.String())
+	}
+}
+
+func TestSmokeOffline(t *testing.T) {
+	var out bytes.Buffer
+	if err := Main(context.Background(), []string{"--smoke"}, strings.NewReader(""), &out, io.Discard); err != nil {
+		t.Fatalf("--smoke: %v", err)
+	}
+	if !strings.Contains(out.String(), "smoke ok:") {
+		t.Fatalf("unexpected smoke output: %q", out.String())
+	}
+}
+
+func TestPathPickerShellSelectsFileAndDir(t *testing.T) {
 	dir := t.TempDir()
-	fileModel, fileSelection, err := pickerModel(dir, "file")
-	if err != nil {
+	file := filepath.Join(dir, "flow.mmd")
+	if err := os.WriteFile(file, []byte("graph TD; A-->B\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	request := ochazuke.Request{Noun: "selection", Verb: "accept"}
-	if _, err := fileModel.Runtime.Execute(request); err == nil {
-		t.Fatal("file picker accepted a directory")
-	}
-	if *fileSelection != "" || fileModel.Runtime.Quit {
-		t.Fatal("invalid selection ended the picker")
-	}
-	dirModel, dirSelection, err := pickerModel(dir, "dir")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dirModel.Runtime.Execute(request); err != nil {
-		t.Fatal(err)
-	}
-	if *dirSelection != dir || !dirModel.Runtime.Quit {
-		t.Fatalf("selection = %q, quit = %v", *dirSelection, dirModel.Runtime.Quit)
-	}
-}
 
-// ctrl+o in the path field runs picker.open: the path picker opens on its
-// find source, and esc closes it again (no NewPicker shim is involved).
-func TestPickerCtrlOOpensPathPicker(t *testing.T) {
-	model, _, err := pickerModel(t.TempDir(), "file")
+	sh, sel, err := newPathPickerShell(dir, "file")
 	if err != nil {
 		t.Fatal(err)
 	}
-	model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	model.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
-	if model.Runtime.Chooser(ochazuke.PathChooserKind) == nil {
-		t.Fatal("ctrl+o did not open the path picker")
+	d := newDriver(sh, nil, 100, 24)
+	d.typeText("flow")
+	d.keys("enter")
+	if *sel != file {
+		t.Fatalf("file picker selected %q; want %q", *sel, file)
 	}
-	model.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	model.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
-	if model.Runtime.Chooser(ochazuke.PathChooserKind) != nil {
-		t.Fatal("esc, q did not close the path picker")
-	}
-}
 
-func TestPickerDeclaresSingularNamespace(t *testing.T) {
-	m, _, err := pickerModel(t.TempDir(), "file")
+	shDir, selDir, err := newPathPickerShell(dir, "dir")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ochazuke.DefaultNamespace != "mermaid" {
-		t.Fatalf("default namespace %q; want mermaid", ochazuke.DefaultNamespace)
+	dDir := newDriver(shDir, nil, 100, 24)
+	dDir.keys("up", "enter")
+	if *selDir != dir {
+		t.Fatalf("dir picker selected %q; want %q", *selDir, dir)
 	}
-	op, ok := m.Runtime.Operations.Find("selection.accept")
-	if !ok || op.Namespace() != "mermaid" || op.Name() != "accept" {
-		t.Fatalf("selection.accept: %v %q %q", ok, op.Namespace(), op.Name())
-	}
+	_ = pathpicker.PickFile
 }
